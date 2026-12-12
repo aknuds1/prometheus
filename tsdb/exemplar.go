@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
 	"unicode/utf8"
@@ -32,13 +33,14 @@ import (
 const (
 	// Indicates that there is no index entry for an exemplar.
 	noExemplar = -1
-	// Estimated number of exemplars per series, for sizing the index.
-	estimatedExemplarsPerSeries = 16
+	// Initial buffer length allocated on the first exemplar append, capped at maxSize.
+	initialExemplarBufferSize = 64
 )
 
 type CircularExemplarStorage struct {
 	lock                sync.RWMutex
 	exemplars           []circularBufferEntry
+	maxSize             int64
 	nextIndex           int
 	metrics             *ExemplarMetrics
 	oooTimeWindowMillis int64
@@ -120,15 +122,10 @@ func NewExemplarMetrics(reg prometheus.Registerer) *ExemplarMetrics {
 // If len <= 0, then the exemplar storage is essentially a noop storage but can later be
 // resized to store exemplars. If oooTimeWindowMillis <= 0, out-of-order exemplars are disabled.
 func NewCircularExemplarStorage(length int64, m *ExemplarMetrics, oooTimeWindowMillis int64) (ExemplarStorage, error) {
-	if length < 0 {
-		length = 0
-	}
-	if oooTimeWindowMillis < 0 {
-		oooTimeWindowMillis = 0
-	}
+	length = max(0, length)
+	oooTimeWindowMillis = max(0, oooTimeWindowMillis)
 	c := &CircularExemplarStorage{
-		exemplars:           make([]circularBufferEntry, length),
-		index:               make(map[string]*indexEntry, length/estimatedExemplarsPerSeries),
+		maxSize:             length,
 		metrics:             m,
 		oooTimeWindowMillis: oooTimeWindowMillis,
 	}
@@ -230,7 +227,7 @@ func (ce *CircularExemplarStorage) ValidateExemplar(l labels.Labels, e exemplar.
 // Not thread safe. The appended parameters tells us whether this is an external validation, or internal
 // as a result of an AddExemplar call, in which case we should update any relevant metrics.
 func (ce *CircularExemplarStorage) validateExemplar(idx *indexEntry, e exemplar.Exemplar, appended bool) error {
-	if len(ce.exemplars) == 0 {
+	if ce.maxSize <= 0 {
 		return storage.ErrExemplarsDisabled
 	}
 
@@ -292,29 +289,32 @@ func (ce *CircularExemplarStorage) SetOutOfOrderTimeWindow(d int64) {
 	ce.oooTimeWindowMillis = d
 }
 
-// Resize changes the size of exemplar buffer by allocating a new buffer and
-// migrating data to it. Exemplars are kept when possible. Shrinking will discard
-// old data (in order of ingestion) as needed. Returns the number of migrated
-// exemplars.
+// Resize updates the maximum capacity of the exemplar buffer. When l is smaller
+// than the currently allocated buffer, it shrinks and discards old data (in
+// order of ingestion) as needed. When l is at least the currently allocated
+// length, the buffer is kept as-is and grows on demand up to l as exemplars are
+// appended. Returns the number of migrated exemplars.
 func (ce *CircularExemplarStorage) Resize(l int64) int {
 	// Accept negative values as just 0 size.
-	if l <= 0 {
-		l = 0
-	}
+	l = max(0, l)
 
 	ce.lock.Lock()
 	defer ce.lock.Unlock()
 
-	oldSize := int64(len(ce.exemplars))
+	if l == ce.maxSize {
+		// NOOP.
+		return 0
+	}
+
+	ce.maxSize = l
 	migrated := 0
 	switch {
-	case l == oldSize:
-		// NOOP.
-		return migrated
-	case l > oldSize:
-		migrated = ce.grow(l)
-	case l < oldSize:
-		migrated = ce.shrink(l)
+	case l == 0:
+		ce.exemplars = nil
+		ce.index = nil
+		ce.nextIndex = 0
+	case l < int64(len(ce.exemplars)):
+		migrated = ce.shrink(int(l))
 	}
 
 	ce.computeMetrics()
@@ -322,67 +322,115 @@ func (ce *CircularExemplarStorage) Resize(l int64) int {
 	return migrated
 }
 
-// grow the circular buffer to have size l by allocating a new slice and copying
-// the old data to it. After growing, ce.nextIndex points to the next free entry
-// in the buffer. This function must be called with the lock acquired.
-func (ce *CircularExemplarStorage) grow(l int64) int {
+// ensureCapacity allocates the initial buffer on the first append or grows a
+// full buffer when below maxSize. It returns true if a wrapped buffer was
+// compacted, invalidating previously computed buffer indices. This function
+// must be called with the lock acquired and int64(len(ce.exemplars)) < ce.maxSize.
+func (ce *CircularExemplarStorage) ensureCapacity() bool {
+	if len(ce.exemplars) == 0 {
+		ce.exemplars = make([]circularBufferEntry, min(ce.maxSize, initialExemplarBufferSize))
+		ce.index = make(map[string]*indexEntry)
+		return false
+	}
+	if ce.exemplars[ce.nextIndex].ref == nil {
+		return false
+	}
+	wasWrapped := ce.nextIndex != 0
+	ce.grow(min(ce.maxSize, max(int64(len(ce.exemplars))*2, initialExemplarBufferSize)))
+	return wasWrapped
+}
+
+// grow expands the full circular buffer to size l by allocating a new slice and
+// copying the old data to it. After growing, ce.nextIndex points to the next
+// free entry in the buffer. This function must be called with the lock acquired
+// and only when the buffer is full.
+func (ce *CircularExemplarStorage) grow(l int64) {
 	oldSize := len(ce.exemplars)
 	newSlice := make([]circularBufferEntry, l)
+	if ce.nextIndex == 0 {
+		// Buffer has not wrapped past index 0, so existing indices stay valid.
+		copy(newSlice, ce.exemplars)
+		ce.nextIndex = oldSize
+		ce.exemplars = newSlice
+		return
+	}
 	ranges := []intRange{
 		{from: ce.nextIndex, to: oldSize},
 		{from: 0, to: ce.nextIndex},
 	}
-	totalCopied, migrated := copyExemplarRanges(ce.index, newSlice, ce.exemplars, ranges)
+	totalCopied, _ := copyExemplarRanges(ce.index, newSlice, ce.exemplars, ranges)
 	ce.nextIndex = totalCopied
 	ce.exemplars = newSlice
-	return migrated
 }
 
-// shrink the circular buffer by either trimming from the right or deleting the
-// oldest samples to accommodate the new size l. This function must be called
-// with the lock acquired.
-func (ce *CircularExemplarStorage) shrink(l int64) (migrated int) {
+// shrink reduces the circular buffer to newCap (0 < newCap < len(ce.exemplars))
+// by trimming unused capacity or evicting the oldest entries in ingestion order.
+// This function must be called with the lock acquired.
+func (ce *CircularExemplarStorage) shrink(newCap int) int {
 	oldSize := len(ce.exemplars)
-	diff := int(int64(oldSize) - l)
-	deleteStart := ce.nextIndex
-	deleteEnd := (deleteStart + diff) % oldSize
+	oldIndexLen := len(ce.index)
+	newSlice := make([]circularBufferEntry, newCap)
 
-	// Remove items from the buffer starting from c.nextIndex. This drops older
-	// entries first in the order of ingestion.
-	for i := range diff {
-		idx := (deleteStart + i) % oldSize
-		ref := ce.exemplars[idx].ref
-		if ce.removeExemplar(&ce.exemplars[idx]) {
-			ce.removeIndex(ref)
+	var migrated int
+	if ce.exemplars[ce.nextIndex].ref == nil {
+		// Partially filled buffer: occupied entries sit contiguously in [0:count].
+		count := ce.nextIndex
+		if count <= newCap {
+			copy(newSlice, ce.exemplars[:count])
+			ce.nextIndex = count % newCap
+			migrated = count
+		} else {
+			evict := count - newCap
+			for i := range evict {
+				ref := ce.exemplars[i].ref
+				if ce.removeExemplar(&ce.exemplars[i]) {
+					ce.removeIndex(ref)
+				}
+			}
+			var totalCopied int
+			totalCopied, migrated = copyExemplarRanges(ce.index, newSlice, ce.exemplars, []intRange{
+				{from: evict, to: count},
+			})
+			ce.nextIndex = totalCopied % newCap
 		}
+	} else {
+		diff := oldSize - newCap
+		deleteStart := ce.nextIndex
+		deleteEnd := (deleteStart + diff) % oldSize
+
+		// Remove items from the buffer starting from ce.nextIndex. This drops older
+		// entries first in the order of ingestion.
+		for i := range diff {
+			idx := (deleteStart + i) % oldSize
+			ref := ce.exemplars[idx].ref
+			if ce.removeExemplar(&ce.exemplars[idx]) {
+				ce.removeIndex(ref)
+			}
+		}
+
+		var totalCopied int
+		if deleteStart < deleteEnd {
+			// We delete an "inner" section of the circular buffer.
+			totalCopied, migrated = copyExemplarRanges(ce.index, newSlice, ce.exemplars, []intRange{
+				{from: deleteEnd, to: oldSize},
+				{from: 0, to: deleteStart},
+			})
+		} else {
+			// We keep an "inner" section of the circular buffer.
+			totalCopied, migrated = copyExemplarRanges(ce.index, newSlice, ce.exemplars, []intRange{
+				{from: deleteEnd, to: deleteStart},
+			})
+		}
+		ce.nextIndex = totalCopied % newCap
 	}
 
-	newSlice := make([]circularBufferEntry, int(l))
-
-	var totalCopied int
-	switch {
-	case deleteStart == deleteEnd:
-		// The entire buffer was cleared (shrink to zero). Note that we don't have to
-		// delete the index since removeExemplar already did. Simply remove all elements
-		// and reset tracking pointers.
-		ce.exemplars = newSlice
-		ce.nextIndex = 0
-		return 0
-	case deleteStart < deleteEnd:
-		// We delete an "inner" section of the circular buffer.
-		totalCopied, migrated = copyExemplarRanges(ce.index, newSlice, ce.exemplars, []intRange{
-			{from: deleteEnd, to: oldSize},
-			{from: 0, to: deleteStart},
-		})
-	case deleteStart > deleteEnd:
-		// We keep an "inner" section of the circular buffer.
-		totalCopied, migrated = copyExemplarRanges(ce.index, newSlice, ce.exemplars, []intRange{
-			{from: deleteEnd, to: deleteStart},
-		})
-	}
-
-	ce.nextIndex = totalCopied % int(l)
 	ce.exemplars = newSlice
+	if len(ce.index)*2 < oldIndexLen {
+		// Reclaim excess map buckets after a steep shrink.
+		rebuilt := make(map[string]*indexEntry, len(ce.index))
+		maps.Copy(rebuilt, ce.index)
+		ce.index = rebuilt
+	}
 	return migrated
 }
 
@@ -392,7 +440,7 @@ func (ce *CircularExemplarStorage) AddExemplar(l labels.Labels, e exemplar.Exemp
 	ce.lock.Lock()
 	defer ce.lock.Unlock()
 
-	if len(ce.exemplars) == 0 {
+	if ce.maxSize <= 0 {
 		return storage.ErrExemplarsDisabled
 	}
 
@@ -424,6 +472,16 @@ func (ce *CircularExemplarStorage) AddExemplar(l labels.Labels, e exemplar.Exemp
 				// value and labels would be too expensive.
 				return nil
 			}
+		}
+	}
+
+	// Lazily allocate on the first valid append, and grow on demand up to maxSize
+	// before evicting existing entries.
+	if int64(len(ce.exemplars)) < ce.maxSize {
+		if ce.ensureCapacity() && outOfOrder {
+			// Wrapped growth compacts entries from index 0, invalidating the
+			// previously found insertionIndex.
+			insertionIndex = ce.findInsertionIndex(e, idx)
 		}
 	}
 

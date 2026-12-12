@@ -25,6 +25,7 @@ import (
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
 	"github.com/prometheus/prometheus/model/exemplar"
@@ -395,12 +396,33 @@ func TestCircularExemplarStorage_Resize(t *testing.T) {
 		labels.MustNewMatcher(labels.MatchRegexp, "trace_id", "(foo|bar)"),
 	}
 
+	// Precondition for the partially-allocated shrink cases below, which append
+	// 10 exemplars into an initial buffer of size initialExemplarBufferSize and
+	// resize to 100, 20, and 5.
+	require.Less(t, 20, initialExemplarBufferSize)
+	require.Less(t, initialExemplarBufferSize, 100)
+
+	tenExemplars := make([]exemplar.Exemplar, 10)
+	for i := range tenExemplars {
+		lbls := series1
+		if i == 0 {
+			// Put the oldest entry on a separate series so shrinking below the
+			// stored count verifies index cleanup for evicted series too.
+			lbls = series2
+		}
+		tenExemplars[i] = exemplar.Exemplar{Labels: lbls, Value: float64(i + 1), Ts: int64(i + 1)}
+	}
+
 	testCases := []struct {
 		name          string
+		initSize      int64
 		exemplars     []exemplar.Exemplar
 		resize        int64
 		wantExemplars []exemplar.Exemplar
 		wantNextIndex int
+		wantBufferLen int
+		checkMigrated bool
+		wantMigrated  int
 		wantError     error
 	}{
 		{
@@ -414,7 +436,7 @@ func TestCircularExemplarStorage_Resize(t *testing.T) {
 				{Labels: series1, Value: 0.1, Ts: 1},
 				{Labels: series1, Value: 0.2, Ts: 2},
 			},
-			wantNextIndex: 3,
+			wantNextIndex: 2,
 		},
 		{
 			name: "in-order, shrink",
@@ -455,7 +477,7 @@ func TestCircularExemplarStorage_Resize(t *testing.T) {
 				{Labels: series1, Value: 0.2, Ts: 2},
 				{Labels: series1, Value: 0.3, Ts: 3},
 			},
-			wantNextIndex: 3,
+			wantNextIndex: 2,
 		},
 		{
 			name: "duplicate timestamps",
@@ -476,7 +498,7 @@ func TestCircularExemplarStorage_Resize(t *testing.T) {
 			exemplars:     []exemplar.Exemplar{},
 			resize:        10,
 			wantExemplars: []exemplar.Exemplar{},
-			wantNextIndex: 3,
+			wantNextIndex: 0,
 		},
 		{
 			name:          "empty input, shrink",
@@ -531,13 +553,50 @@ func TestCircularExemplarStorage_Resize(t *testing.T) {
 			wantExemplars: []exemplar.Exemplar{
 				{Labels: series1, Value: 0.1, Ts: 1},
 			},
+			wantNextIndex: 1,
+		},
+		{
+			name:          "partially allocated, shrink above buffer length",
+			initSize:      200,
+			exemplars:     tenExemplars,
+			resize:        100,
+			wantExemplars: tenExemplars,
+			wantNextIndex: 10,
+			wantBufferLen: initialExemplarBufferSize,
+			checkMigrated: true,
+			wantMigrated:  0,
+		},
+		{
+			name:          "partially allocated, shrink below buffer length without eviction",
+			initSize:      200,
+			exemplars:     tenExemplars,
+			resize:        20,
+			wantExemplars: tenExemplars,
+			wantNextIndex: 10,
+			wantBufferLen: 20,
+			checkMigrated: true,
+			wantMigrated:  10,
+		},
+		{
+			name:          "partially allocated, shrink below stored count evicts oldest",
+			initSize:      200,
+			exemplars:     tenExemplars,
+			resize:        5,
+			wantExemplars: tenExemplars[5:],
 			wantNextIndex: 0,
+			wantBufferLen: 5,
+			checkMigrated: true,
+			wantMigrated:  5,
 		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			exs, err := NewCircularExemplarStorage(3, eMetrics, 100)
+			initSize := tc.initSize
+			if initSize == 0 {
+				initSize = 3
+			}
+			exs, err := NewCircularExemplarStorage(initSize, eMetrics, 100)
 			require.NoError(t, err)
 			es := exs.(*CircularExemplarStorage)
 
@@ -549,7 +608,7 @@ func TestCircularExemplarStorage_Resize(t *testing.T) {
 			if testing.Verbose() {
 				t.Logf("Buffer[before-resize]:\n%s", debugCircularBuffer(es))
 			}
-			es.Resize(tc.resize)
+			migrated := es.Resize(tc.resize)
 			if testing.Verbose() {
 				t.Logf("Buffer[after-resize]:\n%s", debugCircularBuffer(es))
 			}
@@ -566,11 +625,18 @@ func TestCircularExemplarStorage_Resize(t *testing.T) {
 			})
 			require.Equal(t, tc.wantExemplars, flat, "exemplar mismatch")
 			require.Equal(t, tc.wantNextIndex, es.nextIndex, "next index mismatch")
+			if tc.wantBufferLen > 0 {
+				require.Len(t, es.exemplars, tc.wantBufferLen)
+			}
+			if tc.checkMigrated {
+				require.Equal(t, tc.wantMigrated, migrated)
+			}
 		})
 	}
 
 	resizeTwiceCases := []struct {
 		name           string
+		initSize       int64
 		addExemplars1  []exemplar.Exemplar
 		resize1        int64
 		wantExemplars1 []exemplar.Exemplar
@@ -725,11 +791,42 @@ func TestCircularExemplarStorage_Resize(t *testing.T) {
 				{Labels: series1, Value: 0.2, Ts: 2},
 			},
 		},
+		{
+			// Wrap a 2-slot buffer without shrinking so nextIndex == 1 (oldest at
+			// slot 1, newest at slot 0), raise maxSize to 5, then insert an OOO
+			// exemplar whose insertionIndex must be recomputed after wrapped grow
+			// compacts entries to [0:2].
+			name:     "wrapped grow then out-of-order insert",
+			initSize: 2,
+			addExemplars1: []exemplar.Exemplar{
+				{Labels: series1, Value: 1, Ts: 10},
+				{Labels: series1, Value: 2, Ts: 20},
+				{Labels: series1, Value: 4, Ts: 40},
+			},
+			resize1: 5,
+			wantExemplars1: []exemplar.Exemplar{
+				{Labels: series1, Value: 2, Ts: 20},
+				{Labels: series1, Value: 4, Ts: 40},
+			},
+			resize2: 5,
+			addExemplars2: []exemplar.Exemplar{
+				{Labels: series1, Value: 3, Ts: 30},
+			},
+			wantExemplars2: []exemplar.Exemplar{
+				{Labels: series1, Value: 2, Ts: 20},
+				{Labels: series1, Value: 3, Ts: 30},
+				{Labels: series1, Value: 4, Ts: 40},
+			},
+		},
 	}
 
 	for _, tc := range resizeTwiceCases {
 		t.Run(tc.name, func(t *testing.T) {
-			exs, err := NewCircularExemplarStorage(3, eMetrics, 100)
+			initSize := tc.initSize
+			if initSize == 0 {
+				initSize = 3
+			}
+			exs, err := NewCircularExemplarStorage(initSize, eMetrics, 100)
 			require.NoError(t, err)
 			es := exs.(*CircularExemplarStorage)
 			for _, ex := range tc.addExemplars1 {
@@ -759,7 +856,8 @@ func TestStorageOverflow(t *testing.T) {
 	// Test that circular buffer index and assignment
 	// works properly, adding more exemplars than can
 	// be stored and then querying for them.
-	exs, err := NewCircularExemplarStorage(5, eMetrics, 0)
+	const maxExemplars = 5
+	exs, err := NewCircularExemplarStorage(maxExemplars, eMetrics, 0)
 	require.NoError(t, err)
 	es := exs.(*CircularExemplarStorage)
 
@@ -767,7 +865,7 @@ func TestStorageOverflow(t *testing.T) {
 	l := labels.FromStrings(lName, lValue)
 
 	var eList []exemplar.Exemplar
-	for i := 0; i < len(es.exemplars)+1; i++ {
+	for i := range maxExemplars + 1 {
 		e := exemplar.Exemplar{
 			Labels: labels.FromStrings("trace_id", "a"),
 			Value:  float64(i+1) / 10,
@@ -815,7 +913,8 @@ func TestSelectExemplar(t *testing.T) {
 }
 
 func TestSelectExemplar_MultiSeries(t *testing.T) {
-	exs, err := NewCircularExemplarStorage(5, eMetrics, 0)
+	const maxExemplars = 5
+	exs, err := NewCircularExemplarStorage(maxExemplars, eMetrics, 0)
 	require.NoError(t, err)
 	es := exs.(*CircularExemplarStorage)
 
@@ -824,7 +923,7 @@ func TestSelectExemplar_MultiSeries(t *testing.T) {
 	l2Name := "test_metric2"
 	l2 := labels.FromStrings(labels.MetricName, l2Name, "service", "qwer")
 
-	for i := 0; i < len(es.exemplars); i++ {
+	for i := range maxExemplars {
 		e1 := exemplar.Exemplar{
 			Labels: labels.FromStrings("trace_id", "a"),
 			Value:  float64(i+1) / 10,
@@ -964,7 +1063,7 @@ func TestResize(t *testing.T) {
 			newCount:          200,
 			expectedSeries:    []int{99, 98, 1, 0},
 			notExpectedSeries: []int{100},
-			expectedMigrated:  100,
+			expectedMigrated:  0,
 		},
 		{
 			name:              "Shrink",
@@ -1050,8 +1149,136 @@ func TestResize(t *testing.T) {
 				require.NoError(t, err)
 				require.Empty(t, ex)
 			}
+
+			startCount := max(0, tc.startSize)
+			if tc.newCount > startCount {
+				// Verify that deferred growth allows filling up to the new maxSize.
+				for i := startCount; i < tc.newCount; i++ {
+					err = es.AddExemplar(labels.FromStrings("service", strconv.Itoa(int(i))), exemplar.Exemplar{
+						Value: float64(i),
+						Ts:    i,
+					})
+					require.NoError(t, err)
+				}
+				for _, expected := range []int64{0, tc.newCount - 1} {
+					matchers[0].Value = strconv.Itoa(int(expected))
+					ex, err := q.Select(0, math.MaxInt64, matchers)
+					require.NoError(t, err)
+					require.NotEmpty(t, ex)
+				}
+			}
 		})
 	}
+}
+
+func TestCircularExemplarStorage_LazyAllocation(t *testing.T) {
+	// Precondition: maxSize (200) must exceed 2*initialExemplarBufferSize so
+	// appends below exercise multiple doublings and non-power-of-two capping.
+	const maxSize = 200
+	require.Greater(t, maxSize, initialExemplarBufferSize*2)
+
+	m := NewExemplarMetrics(prometheus.NewRegistry())
+	exs, err := NewCircularExemplarStorage(100000, m, 100)
+	require.NoError(t, err)
+	es := exs.(*CircularExemplarStorage)
+
+	// Unallocated on construction while advertising configured max_exemplars.
+	require.Nil(t, es.exemplars)
+	require.Nil(t, es.index)
+	require.Equal(t, float64(100000), testutil.ToFloat64(m.maxExemplars))
+	require.Equal(t, float64(0), testutil.ToFloat64(m.exemplarsInStorage))
+
+	// Validation and rejected appends while empty must not allocate storage.
+	l0 := labels.FromStrings("service", "0")
+	validEx := exemplar.Exemplar{Labels: labels.FromStrings("trace_id", "ok"), Value: 1, Ts: 1000}
+	require.NoError(t, es.ValidateExemplar(l0, validEx))
+	tooLongEx := exemplar.Exemplar{Labels: labels.FromStrings("trace_id", strings.Repeat("a", exemplar.ExemplarMaxLabelSetLength)), Value: 1, Ts: 1000}
+	require.ErrorIs(t, es.AddExemplar(l0, tooLongEx), storage.ErrExemplarLabelLength)
+	require.Nil(t, es.exemplars)
+	require.Nil(t, es.index)
+
+	// Raising and lowering maxSize while empty must not allocate storage.
+	require.Equal(t, 0, es.Resize(200000))
+	require.Equal(t, float64(200000), testutil.ToFloat64(m.maxExemplars))
+	require.Equal(t, 0, es.Resize(maxSize))
+	require.Equal(t, float64(maxSize), testutil.ToFloat64(m.maxExemplars))
+	require.Nil(t, es.exemplars)
+	require.Nil(t, es.index)
+
+	// Fill the initial buffer (64 entries). Put the first two entries on l0 so
+	// l0 has oldest != newest, enabling the in-window OOO duplicate-timestamp
+	// check below at full initial capacity.
+	for i := range initialExemplarBufferSize {
+		series := l0
+		if i >= 2 {
+			series = labels.FromStrings("service", strconv.Itoa(i))
+		}
+		err = es.AddExemplar(series, exemplar.Exemplar{
+			Value: float64(i),
+			Ts:    1000 + int64(i)*10,
+		})
+		require.NoError(t, err)
+		require.Len(t, es.exemplars, initialExemplarBufferSize)
+	}
+
+	// At full initial capacity, exact duplicates, out-of-window OOO exemplars,
+	// and in-window OOO duplicate-timestamp exemplars must not trigger growth.
+	require.NoError(t, es.AddExemplar(l0, exemplar.Exemplar{Value: 1, Ts: 1010}))
+	require.ErrorIs(t, es.AddExemplar(l0, exemplar.Exemplar{Value: 98, Ts: 800}), storage.ErrOutOfOrderExemplar)
+	require.NoError(t, es.AddExemplar(l0, exemplar.Exemplar{Value: 99, Ts: 1000}))
+	require.Len(t, es.exemplars, initialExemplarBufferSize)
+
+	// Grow through doubling (64 -> 128 -> 200) and overflow by 15 entries so
+	// indices 0..14 are evicted, leaving 200 distinct series ("15".."214") with
+	// nextIndex == 15 (so the subsequent shrink wraps deleteEnd past index 0).
+	const overflow = 15
+	for i := initialExemplarBufferSize; i < maxSize+overflow; i++ {
+		series := labels.FromStrings("service", strconv.Itoa(i))
+		err = es.AddExemplar(series, exemplar.Exemplar{
+			Value: float64(i),
+			Ts:    1000 + int64(i)*10,
+		})
+		require.NoError(t, err)
+
+		wantLen := initialExemplarBufferSize * 2
+		if i >= initialExemplarBufferSize*2 {
+			wantLen = maxSize
+		}
+		require.Len(t, es.exemplars, wantLen)
+
+		wantStored := min(i+1, maxSize)
+		require.Equal(t, float64(wantStored), testutil.ToFloat64(m.exemplarsInStorage))
+		oldestIdx := max(0, i+1-maxSize)
+		require.Equal(t, float64(1000+int64(oldestIdx)*10)/1000, testutil.ToFloat64(m.lastExemplarsTs))
+	}
+	require.Len(t, es.index, maxSize)
+
+	// Steep shrink (200 -> 10) evicts oldest entries across wraparound and
+	// compacts es.index.
+	require.Equal(t, 10, es.Resize(10))
+	require.Len(t, es.exemplars, 10)
+	require.Len(t, es.index, 10)
+	q, err := es.Querier(t.Context())
+	require.NoError(t, err)
+	allMatcher := []*labels.Matcher{labels.MustNewMatcher(labels.MatchRegexp, "service", ".+")}
+	got, err := q.Select(0, math.MaxInt64, allMatcher)
+	require.NoError(t, err)
+	require.Len(t, got, 10)
+	for i := maxSize + overflow - 10; i < maxSize+overflow; i++ {
+		mService := []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, "service", strconv.Itoa(i))}
+		res, err := q.Select(0, math.MaxInt64, mService)
+		require.NoError(t, err)
+		require.Len(t, res, 1)
+	}
+
+	// Resizing to 0 releases both the slice and the index map, and disables appends.
+	require.Equal(t, 0, es.Resize(0))
+	require.Nil(t, es.exemplars)
+	require.Nil(t, es.index)
+	require.Equal(t, float64(0), testutil.ToFloat64(m.exemplarsInStorage))
+	require.Equal(t, float64(0), testutil.ToFloat64(m.seriesWithExemplarsInStorage))
+	require.ErrorIs(t, es.ValidateExemplar(l0, validEx), storage.ErrExemplarsDisabled)
+	require.ErrorIs(t, es.AddExemplar(l0, validEx), storage.ErrExemplarsDisabled)
 }
 
 func BenchmarkAddExemplar(b *testing.B) {
@@ -1212,7 +1439,8 @@ func BenchmarkResizeExemplars(b *testing.B) {
 				es := exs.(*CircularExemplarStorage)
 
 				var l labels.Labels
-				for i := 0; i < int(float64(tc.startSize)*float64(1.5)); i++ {
+				numSetup := int(float64(tc.startSize) * float64(1.5))
+				for i := range numSetup {
 					if i%100 == 0 {
 						l = labels.FromStrings("service", strconv.Itoa(i))
 					}
@@ -1224,6 +1452,14 @@ func BenchmarkResizeExemplars(b *testing.B) {
 				}
 				b.StartTimer()
 				es.Resize(tc.endSize)
+				if tc.endSize > tc.startSize {
+					// Trigger deferred buffer growth on the next append so the benchmark
+					// measures the full growth cost rather than an O(1) limit update.
+					err = es.AddExemplar(l, exemplar.Exemplar{Value: float64(numSetup), Ts: int64(numSetup)})
+					if err != nil {
+						require.NoError(b, err)
+					}
+				}
 			}
 		})
 	}
